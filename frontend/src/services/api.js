@@ -40,6 +40,21 @@ const getData = async (path, params) => {
 };
 
 export const dashboardApi = {
+  importCsv: async (file, onUploadProgress) => {
+    const formData = new FormData();
+    formData.append('file', file);
+
+    const response = await api.post('/dashboard/import-csv', formData, {
+      onUploadProgress: (event) => {
+        if (event.total && onUploadProgress) {
+          onUploadProgress(Math.round((event.loaded * 100) / event.total));
+        }
+      }
+    });
+
+    return response.data.data;
+  },
+
   getFilterOptions: (filters) =>
     getData('/dashboard/filter-options', filters),
 

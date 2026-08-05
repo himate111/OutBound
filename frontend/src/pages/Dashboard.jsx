@@ -86,6 +86,9 @@ function Dashboard() {
   const [dashboard, setDashboard] = useState(emptyDashboard);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState(0);
+  const [importMessage, setImportMessage] = useState(null);
   const [error, setError] = useState('');
   const [lastUpdated, setLastUpdated] = useState(null);
 
@@ -192,6 +195,33 @@ months: defaultOptions.months,
     setFilters(defaultFilters);
   };
 
+  const importCsv = async (file) => {
+    setImporting(true);
+    setImportProgress(0);
+    setImportMessage(null);
+
+    try {
+      const summary = await dashboardApi.importCsv(file, setImportProgress);
+      setImportProgress(100);
+      setImportMessage({
+        type: summary.failedRows || summary.warnings?.length ? 'warning' : 'success',
+        text: [
+          `Import complete: ${summary.importedRows} imported, ${summary.skippedRows} skipped, ${summary.failedRows} failed out of ${summary.totalRows} rows.`,
+          ...(summary.warnings || [])
+        ].join(' ')
+      });
+
+      await Promise.all([
+        loadFilterOptions(filters),
+        loadDashboard(filters, true)
+      ]);
+    } catch (importError) {
+      setImportMessage({ type: 'error', text: `Import failed: ${importError.message}` });
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const kpis = dashboard.kpis || {};
 
   return (
@@ -202,7 +232,25 @@ months: defaultOptions.months,
           lastUpdated={lastUpdated}
           refreshing={refreshing}
           onRefresh={() => loadDashboard(filters, true)}
+          importing={importing}
+          importProgress={importProgress}
+          onImport={importCsv}
         />
+
+        {importMessage ? (
+          <div
+            role="status"
+            className={`rounded-md border px-4 py-3 text-sm font-medium ${
+              importMessage.type === 'error'
+                ? 'border-red-200 bg-red-50 text-red-800'
+                : importMessage.type === 'warning'
+                  ? 'border-amber-200 bg-amber-50 text-amber-800'
+                  : 'border-green-200 bg-green-50 text-green-800'
+            }`}
+          >
+            {importMessage.text}
+          </div>
+        ) : null}
 
         <FilterBar
           filters={filters}

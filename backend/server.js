@@ -36,10 +36,11 @@ app.get('*', (req, res) => {
 
 app.use((error, req, res, next) => {
   const isProduction = process.env.NODE_ENV === 'production';
+  const isUploadTooLarge = error.code === 'LIMIT_FILE_SIZE';
 
   console.error(error);
-  res.status(error.status || 500).json({
-    message: 'Dashboard API request failed',
+  res.status(isUploadTooLarge ? 400 : error.status || 500).json({
+    message: isUploadTooLarge ? 'CSV files must be 10 MB or smaller.' : 'Dashboard API request failed',
     detail: isProduction ? undefined : error.message
   });
 });

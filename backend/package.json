@@ -10,8 +10,10 @@
   },
   "dependencies": {
     "cors": "^2.8.5",
+    "csv-parse": "^7.0.2",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "multer": "^2.2.0",
     "mysql2": "^3.11.5"
   },
   "devDependencies": {

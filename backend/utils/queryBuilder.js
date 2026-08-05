@@ -1,5 +1,20 @@
 const DEFAULT_MONTH = 'All';
 
+const MONTH_NUMBERS = {
+  Jan: 1,
+  Feb: 2,
+  Mar: 3,
+  Apr: 4,
+  May: 5,
+  Jun: 6,
+  Jul: 7,
+  Aug: 8,
+  Sep: 9,
+  Oct: 10,
+  Nov: 11,
+  Dec: 12
+};
+
 const hasFilterValue = (value) => {
 
   if (Array.isArray(value)) {
@@ -97,6 +112,40 @@ const addExactFilter = (
   );
 };
 
+const addMonthFilter = (clauses, params, value) => {
+  if (!hasFilterValue(value)) return;
+
+  const months = normalizeArray(value)
+    .map((item) => String(item || '').trim())
+    .filter((item) => item && item.toLowerCase() !== DEFAULT_MONTH.toLowerCase());
+
+  if (!months.length) return;
+
+  const fallbackMonthNumbers = [...new Set(
+    months
+      .map((month) => MONTH_NUMBERS[month])
+      .filter(Boolean)
+  )];
+  const reportMonthPlaceholders = months.map(() => '?').join(',');
+
+  if (!fallbackMonthNumbers.length) {
+    // Preserve the historical exact report_month filter for non-calendar labels.
+    clauses.push(`TRIM(report_month) IN (${reportMonthPlaceholders})`);
+    params.push(...months);
+    return;
+  }
+
+  const callTimeMonthPlaceholders = fallbackMonthNumbers.map(() => '?').join(',');
+  clauses.push(
+    `(TRIM(report_month) IN (${reportMonthPlaceholders})
+      OR (
+        (report_month IS NULL OR TRIM(report_month) = '')
+        AND MONTH(call_time) IN (${callTimeMonthPlaceholders})
+      ))`
+  );
+  params.push(...months, ...fallbackMonthNumbers);
+};
+
 const buildWhereClause = (
   filters = {},
   options = {}
@@ -145,10 +194,9 @@ const buildWhereClause = (
     hasFilterValue(filters.month)
   ) {
 
-    addExactFilter(
+    addMonthFilter(
       clauses,
       params,
-      'report_month',
       filters.month
     );
   }
