@@ -15,6 +15,13 @@ const {
 const OUTCOME_ORDER = ['Connected', 'Not Connected', 'Autosave', 'Call Back', 'Blank / Unknown'];
 const SHIFT_ORDER = ['Morning Shift', 'Evening Shift', 'Night Shift'];
 const FUTURE_READY_MONTHS = [];
+const CONNECTED_THRESHOLD_SECONDS = 3;
+const AGENT_DURATION_SECONDS = durationSecondsExpression('agent_durn');
+const AGENT_DURATION_CLASSIFICATION = {
+  connected: `(${AGENT_DURATION_SECONDS}) >= ${CONNECTED_THRESHOLD_SECONDS}`,
+  notConnected: `(${AGENT_DURATION_SECONDS}) < ${CONNECTED_THRESHOLD_SECONDS}`,
+  others: `(${AGENT_DURATION_SECONDS}) IS NULL`
+};
 
 const HEADER_ALIASES = {
   sr_no: 'sr_no',
@@ -318,8 +325,7 @@ console.log('FILTERS:', filters);
   const avgTotalDuration =
     durationSecondsExpression('total_durn');
 
-  const avgTalkDuration =
-    durationSecondsExpression('agent_durn');
+  const avgTalkDuration = AGENT_DURATION_SECONDS;
 
 
 const [filteredRows] = await pool.execute(
@@ -330,17 +336,24 @@ const [filteredRows] = await pool.execute(
 
     COUNT(
       CASE
-        WHEN TRIM(disposition) = 'Connected'
+        WHEN ${AGENT_DURATION_CLASSIFICATION.connected}
         THEN 1
       END
     ) AS connectedCalls,
 
     COUNT(
       CASE
-        WHEN TRIM(disposition) = 'Not Connected'
+        WHEN ${AGENT_DURATION_CLASSIFICATION.notConnected}
         THEN 1
       END
     ) AS notConnected,
+
+    COUNT(
+      CASE
+        WHEN ${AGENT_DURATION_CLASSIFICATION.others}
+        THEN 1
+      END
+    ) AS otherCalls,
 
     AVG(${avgTotalDuration})
       AS avgTotalDurationSeconds,
@@ -369,10 +382,8 @@ const totalCalls =
   const notConnected =
     toNumber(result.notConnected);
 
-    const otherCalls =
-  totalCalls -
-  connectedCalls -
-  notConnected;
+  const otherCalls =
+    toNumber(result.otherCalls);
 
 const notConnectedPercent =
   totalCalls
@@ -719,17 +730,24 @@ const getCallsByMonth = async (req, res) => {
 
   COUNT(
     CASE
-      WHEN TRIM(disposition) = 'Connected'
+      WHEN ${AGENT_DURATION_CLASSIFICATION.connected}
       THEN 1
     END
   ) AS connectedCalls,
 
   COUNT(
   CASE
-    WHEN TRIM(disposition) = 'Not Connected'
+    WHEN ${AGENT_DURATION_CLASSIFICATION.notConnected}
     THEN 1
   END
-) AS notConnectedCalls
+) AS notConnectedCalls,
+
+  COUNT(
+    CASE
+      WHEN ${AGENT_DURATION_CLASSIFICATION.others}
+      THEN 1
+    END
+  ) AS otherCalls
 
 FROM cdr_calls
 
@@ -765,9 +783,7 @@ console.log('ROWS:', rows);
     Number(item.notConnectedCalls || 0);
 
   const othersCalls =
-    totalCalls -
-    connectedCalls -
-    notConnectedCalls;
+    Number(item.otherCalls || 0);
 
   const connected =
     (connectedCalls / totalCalls) * 100;
