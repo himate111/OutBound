@@ -22,6 +22,31 @@ const AGENT_DURATION_CLASSIFICATION = {
   notConnected: `(${AGENT_DURATION_SECONDS}) < ${CONNECTED_THRESHOLD_SECONDS}`,
   others: `(${AGENT_DURATION_SECONDS}) IS NULL`
 };
+const EXECUTIVE_SUMMARY_RULES = {
+  minimumCalls: 100,
+  highNotConnectedPercent: 50,
+  campaignDependencyPercent: 60,
+  shiftGapPercentagePoints: 5,
+  shiftMinimumSharePercent: 5,
+  agentRateSpreadPercentagePoints: 20,
+  peakActivityMultiplier: 1.5,
+  dataQualityMinimumSharePercent: 5,
+  durationConflictMinimumSharePercent: 1
+};
+const DATA_QUALITY_SCORE_WEIGHTS = {
+  mandatoryFields: 25,
+  durationIntegrity: 25,
+  outcomeConsistency: 30,
+  contactData: 10,
+  duplicateRecords: 10
+};
+const DATA_QUALITY_SEVERITY_RANK = {
+  Critical: 4,
+  High: 3,
+  Medium: 2,
+  Minor: 1,
+  Pass: 0
+};
 
 const HEADER_ALIASES = {
   sr_no: 'sr_no',
@@ -652,17 +677,33 @@ const getBottomSubDispositions = async (req, res) => {
 
 const getWastedAttempts = async (req, res) => {
   const filters = getFilters(req.query);
-  const { where, params } = buildWhereClause(filters, { forcedDisposition: 'Not Connected' });
+  const { where, params } = buildWhereClause(filters, { ignore: ['disposition'] });
+  const wastedAttemptsWhere = appendCondition(
+    where,
+    AGENT_DURATION_CLASSIFICATION.notConnected
+  );
   const limit = getLimit(req.query.limit, 10, 25);
 
   const [rows] = await pool.execute(
     `
+      WITH filtered_wasted_attempts AS (
+        SELECT
+          COALESCE(NULLIF(TRIM(sub_disposition), ''), 'Blank / Unknown') AS name
+        FROM cdr_calls
+        ${wastedAttemptsWhere}
+      ),
+      category_counts AS (
+        SELECT
+          name,
+          COUNT(*) AS value
+        FROM filtered_wasted_attempts
+        GROUP BY name
+      )
       SELECT
-        COALESCE(NULLIF(TRIM(sub_disposition), ''), 'Blank / Unknown') AS name,
-        COUNT(*) AS value
-      FROM cdr_calls
-      ${where}
-      GROUP BY COALESCE(NULLIF(TRIM(sub_disposition), ''), 'Blank / Unknown')
+        name,
+        value,
+        (value * 100.0) / NULLIF(SUM(value) OVER (), 0) AS percentage
+      FROM category_counts
       ORDER BY value DESC
       LIMIT ${limit}
     `,
@@ -672,7 +713,8 @@ const getWastedAttempts = async (req, res) => {
   res.json({
     data: rows.map((row) => ({
       name: normalizeName(row.name),
-      value: toNumber(row.value)
+      value: toNumber(row.value),
+      percentage: toNumber(row.percentage)
     }))
   });
 };
@@ -701,6 +743,457 @@ const getGroupDistribution = async (req, res) => {
       name: normalizeName(row.name),
       value: toNumber(row.value)
     }))
+  });
+};
+
+const formatExecutiveNumber = (value) => Math.round(toNumber(value)).toLocaleString('en-US');
+
+const formatExecutivePercent = (value) => `${toNumber(value).toFixed(1)}%`;
+
+const getDataQualitySeverity = (count, totalCalls, businessImpact) => {
+  const percentage = totalCalls ? (count / totalCalls) * 100 : 0;
+  const volumeImpact = (
+    percentage >= 10 ? 3
+      : percentage >= 5 ? 2
+        : percentage >= 1 || count >= 100 ? 1
+          : 0
+  );
+  const score = businessImpact + volumeImpact;
+
+  if (score >= 5) return 'Critical';
+  if (score >= 4) return 'High';
+  if (score >= 2) return 'Medium';
+  return 'Minor';
+};
+
+const createDataQualityObservation = ({
+  name,
+  count,
+  totalCalls,
+  businessImpact,
+  impact,
+  sourceFields,
+  action
+}) => {
+  const affectedRecords = toNumber(count);
+
+  return {
+    name,
+    count: affectedRecords,
+    percentage: Number(((affectedRecords / totalCalls) * 100).toFixed(1)),
+    severity: affectedRecords
+      ? getDataQualitySeverity(affectedRecords, totalCalls, businessImpact)
+      : 'Pass',
+    isIssue: affectedRecords > 0,
+    impact,
+    sourceFields,
+    action
+  };
+};
+
+const calculateDataQualityScore = (totalCalls, quality) => {
+  if (!totalCalls) return null;
+
+  const mandatoryFailures = [
+    quality.missingCalledNo,
+    quality.missingCallTime,
+    quality.missingAgent,
+    quality.missingGroup,
+    quality.missingAgentDuration
+  ].reduce((sum, value) => sum + toNumber(value), 0);
+  const durationFailures = [
+    quality.invalidDurationFormat,
+    quality.negativeDuration,
+    quality.agentDurationExceedsTotal,
+    quality.durationDispositionConflict
+  ].reduce((sum, value) => sum + toNumber(value), 0);
+  const outcomeFailures = [
+    quality.missingDisposition,
+    quality.missingSubDisposition
+  ].reduce((sum, value) => sum + toNumber(value), 0);
+  const contactFailures = [
+    quality.missingCalledNo,
+    quality.invalidCalledNo
+  ].reduce((sum, value) => sum + toNumber(value), 0);
+  const duplicateFailures = toNumber(quality.duplicateRecords);
+
+  const weightedPenalty = (
+    (mandatoryFailures / totalCalls) * DATA_QUALITY_SCORE_WEIGHTS.mandatoryFields
+    + (durationFailures / totalCalls) * DATA_QUALITY_SCORE_WEIGHTS.durationIntegrity
+    + (outcomeFailures / totalCalls) * DATA_QUALITY_SCORE_WEIGHTS.outcomeConsistency
+    + (contactFailures / totalCalls) * DATA_QUALITY_SCORE_WEIGHTS.contactData
+    + (duplicateFailures / totalCalls) * DATA_QUALITY_SCORE_WEIGHTS.duplicateRecords
+  );
+
+  return Number(Math.max(0, 100 - weightedPenalty).toFixed(1));
+};
+
+const getExecutiveSummary = async (req, res) => {
+  const filters = getFilters(req.query);
+  const { where, params } = buildWhereClause(filters);
+  const safeWhere = appendCondition(where, 'call_time IS NOT NULL');
+  const totalDurationSeconds = durationSecondsExpression('total_durn');
+  const normalizedDisposition = "LOWER(TRIM(COALESCE(disposition, '')))";
+  const normalizedSubDisposition = "LOWER(TRIM(COALESCE(sub_disposition, '')))";
+
+  const [
+    summaryResult,
+    timeResult,
+    campaignResult,
+    agentResult,
+    duplicateResult
+  ] = await Promise.all([
+    pool.execute(
+      `
+        SELECT
+          COUNT(*) AS totalCalls,
+          COUNT(CASE WHEN ${AGENT_DURATION_CLASSIFICATION.connected} THEN 1 END) AS connectedCalls,
+          COUNT(CASE WHEN ${AGENT_DURATION_CLASSIFICATION.notConnected} THEN 1 END) AS notConnectedCalls,
+          COUNT(CASE WHEN ${AGENT_DURATION_CLASSIFICATION.others} THEN 1 END) AS unclassifiedCalls,
+          AVG(${AGENT_DURATION_SECONDS}) AS averageTalkSeconds,
+          SUM(called_no IS NULL OR TRIM(called_no) = '') AS missingCalledNo,
+          SUM(
+            called_no IS NOT NULL
+            AND TRIM(called_no) <> ''
+            AND (
+              TRIM(called_no) NOT REGEXP '^[0-9+(). -]+$'
+              OR CHAR_LENGTH(REGEXP_REPLACE(TRIM(called_no), '[^0-9]', '')) NOT BETWEEN 7 AND 15
+            )
+          ) AS invalidCalledNo,
+          SUM(
+            disposition IS NULL
+            OR TRIM(disposition) = ''
+            OR ${normalizedDisposition} IN ('-', 'na', 'n/a', 'unknown')
+          ) AS missingDisposition,
+          SUM(
+            sub_disposition IS NULL
+            OR TRIM(sub_disposition) = ''
+            OR ${normalizedSubDisposition} IN ('-', 'na', 'n/a', 'unknown')
+          ) AS missingSubDisposition,
+          SUM(
+            agent_id IS NULL
+            OR TRIM(agent_id) = ''
+            OR TRIM(agent_id) = '-'
+          ) AS missingAgent,
+          SUM(
+            group_name IS NULL
+            OR TRIM(group_name) = ''
+          ) AS missingGroup,
+          SUM(
+            (group_name IS NOT NULL AND LOWER(TRIM(group_name)) IN ('-', 'na', 'n/a', 'unknown'))
+            OR (called_no IS NOT NULL AND LOWER(TRIM(called_no)) IN ('-', 'na', 'n/a', 'unknown'))
+            OR (agent_id IS NOT NULL AND LOWER(TRIM(agent_id)) IN ('-', 'na', 'n/a', 'unknown'))
+            OR ${normalizedDisposition} IN ('-', 'na', 'n/a', 'unknown')
+            OR ${normalizedSubDisposition} IN ('-', 'na', 'n/a', 'unknown')
+            OR (ring_durn IS NOT NULL AND LOWER(TRIM(CAST(ring_durn AS CHAR))) IN ('-', 'na', 'n/a', 'unknown'))
+            OR (queue_durn IS NOT NULL AND LOWER(TRIM(CAST(queue_durn AS CHAR))) IN ('-', 'na', 'n/a', 'unknown'))
+            OR (agent_durn IS NOT NULL AND LOWER(TRIM(CAST(agent_durn AS CHAR))) IN ('-', 'na', 'n/a', 'unknown'))
+            OR (hold_durn IS NOT NULL AND LOWER(TRIM(CAST(hold_durn AS CHAR))) IN ('-', 'na', 'n/a', 'unknown'))
+            OR (total_durn IS NOT NULL AND LOWER(TRIM(CAST(total_durn AS CHAR))) IN ('-', 'na', 'n/a', 'unknown'))
+          ) AS unexpectedPlaceholderValues,
+          SUM(call_time IS NULL) AS missingCallTime,
+          SUM(agent_durn IS NULL OR TRIM(CAST(agent_durn AS CHAR)) = '') AS missingAgentDuration,
+          SUM(ring_durn IS NOT NULL AND TRIM(CAST(ring_durn AS CHAR)) <> '' AND TIME_TO_SEC(ring_durn) IS NULL) AS invalidRingDuration,
+          SUM(queue_durn IS NOT NULL AND TRIM(CAST(queue_durn AS CHAR)) <> '' AND TIME_TO_SEC(queue_durn) IS NULL) AS invalidQueueDuration,
+          SUM(agent_durn IS NOT NULL AND TRIM(CAST(agent_durn AS CHAR)) <> '' AND TIME_TO_SEC(agent_durn) IS NULL) AS invalidAgentDuration,
+          SUM(hold_durn IS NOT NULL AND TRIM(CAST(hold_durn AS CHAR)) <> '' AND TIME_TO_SEC(hold_durn) IS NULL) AS invalidHoldDuration,
+          SUM(total_durn IS NOT NULL AND TRIM(CAST(total_durn AS CHAR)) <> '' AND TIME_TO_SEC(total_durn) IS NULL) AS invalidTotalDuration,
+          SUM(
+            (ring_durn IS NOT NULL AND TRIM(CAST(ring_durn AS CHAR)) <> '' AND TIME_TO_SEC(ring_durn) IS NULL)
+            OR (queue_durn IS NOT NULL AND TRIM(CAST(queue_durn AS CHAR)) <> '' AND TIME_TO_SEC(queue_durn) IS NULL)
+            OR (agent_durn IS NOT NULL AND TRIM(CAST(agent_durn AS CHAR)) <> '' AND TIME_TO_SEC(agent_durn) IS NULL)
+            OR (hold_durn IS NOT NULL AND TRIM(CAST(hold_durn AS CHAR)) <> '' AND TIME_TO_SEC(hold_durn) IS NULL)
+            OR (total_durn IS NOT NULL AND TRIM(CAST(total_durn AS CHAR)) <> '' AND TIME_TO_SEC(total_durn) IS NULL)
+          ) AS invalidDurationFormat,
+          SUM(
+            TIME_TO_SEC(ring_durn) < 0
+            OR TIME_TO_SEC(queue_durn) < 0
+            OR TIME_TO_SEC(agent_durn) < 0
+            OR TIME_TO_SEC(hold_durn) < 0
+            OR TIME_TO_SEC(total_durn) < 0
+          ) AS negativeDuration,
+          SUM((${AGENT_DURATION_SECONDS}) IS NOT NULL AND (${totalDurationSeconds}) IS NOT NULL AND (${AGENT_DURATION_SECONDS}) > (${totalDurationSeconds})) AS agentDurationExceedsTotal,
+          SUM(
+            ((${AGENT_DURATION_SECONDS}) >= ${CONNECTED_THRESHOLD_SECONDS} AND ${normalizedDisposition} = 'not connected')
+            OR ((${AGENT_DURATION_SECONDS}) < ${CONNECTED_THRESHOLD_SECONDS} AND ${normalizedDisposition} = 'connected')
+          ) AS durationDispositionConflict,
+          SUM(
+            sub_disposition IS NULL
+            OR TRIM(sub_disposition) = ''
+            OR ${normalizedSubDisposition} IN ('-', 'na', 'n/a', 'unknown')
+          ) AS unusableSubDisposition
+        FROM cdr_calls
+        ${where}
+      `,
+      params
+    ),
+    pool.execute(
+      `
+        SELECT
+          CASE
+            WHEN HOUR(call_time) >= 7 AND HOUR(call_time) < 15 THEN 'Morning Shift'
+            WHEN HOUR(call_time) >= 15 AND HOUR(call_time) < 23 THEN 'Evening Shift'
+            ELSE 'Night Shift'
+          END AS name,
+          HOUR(call_time) AS hour,
+          COUNT(*) AS totalCalls,
+          COUNT(CASE WHEN ${AGENT_DURATION_CLASSIFICATION.connected} THEN 1 END) AS connectedCalls
+        FROM cdr_calls
+        ${safeWhere}
+        GROUP BY name, HOUR(call_time)
+      `,
+      params
+    ),
+    pool.execute(
+      `
+        SELECT
+          TRIM(group_name) AS name,
+          COUNT(*) AS totalCalls
+        FROM cdr_calls
+        ${appendCondition(where, "group_name IS NOT NULL AND TRIM(group_name) <> ''")}
+        GROUP BY TRIM(group_name)
+        ORDER BY totalCalls DESC, name ASC
+        LIMIT 1
+      `,
+      params
+    ),
+    pool.execute(
+      `
+        SELECT
+          TRIM(agent_id) AS agentId,
+          COUNT(*) AS totalCalls,
+          COUNT(CASE WHEN ${AGENT_DURATION_CLASSIFICATION.connected} THEN 1 END) AS connectedCalls
+        FROM cdr_calls
+        ${appendCondition(where, "agent_id IS NOT NULL AND TRIM(agent_id) <> ''")}
+        GROUP BY TRIM(agent_id)
+        HAVING COUNT(*) >= ${EXECUTIVE_SUMMARY_RULES.minimumCalls}
+      `,
+      params
+    ),
+    pool.execute(
+      `
+        SELECT
+          COALESCE(SUM(rowCount - 1), 0) AS duplicateRecords
+        FROM (
+          SELECT
+            COUNT(*) AS rowCount
+          FROM cdr_calls
+          ${where}
+          GROUP BY SHA2(
+            CONCAT_WS(
+              CHAR(31),
+              COALESCE(CAST(sr_no AS CHAR), '<NULL>'),
+              COALESCE(did_no, '<NULL>'),
+              COALESCE(group_name, '<NULL>'),
+              COALESCE(called_no, '<NULL>'),
+              COALESCE(CAST(call_time AS CHAR), '<NULL>'),
+              COALESCE(ring_durn, '<NULL>'),
+              COALESCE(ivr_dur, '<NULL>'),
+              COALESCE(queue_durn, '<NULL>'),
+              COALESCE(agent_durn, '<NULL>'),
+              COALESCE(hold_durn, '<NULL>'),
+              COALESCE(total_durn, '<NULL>'),
+              COALESCE(call_mode, '<NULL>'),
+              COALESCE(agent_id, '<NULL>'),
+              COALESCE(call_type, '<NULL>'),
+              COALESCE(acd, '<NULL>'),
+              COALESCE(disposition, '<NULL>'),
+              COALESCE(sub_disposition, '<NULL>'),
+              COALESCE(report_month, '<NULL>')
+            ),
+            256
+          )
+          HAVING COUNT(*) > 1
+        ) AS duplicate_groups
+      `,
+      params
+    )
+  ]);
+
+  const overall = summaryResult[0][0] || {};
+  const totalCalls = toNumber(overall.totalCalls);
+
+  if (!totalCalls) {
+    res.json({
+      data: {
+        highlights: ['No calls match the selected filters.'],
+        risks: [],
+        dataQuality: [],
+        dataQualityScore: null,
+        dataQualitySummary: 'No calls match the selected filters.',
+        recommendations: []
+      }
+    });
+    return;
+  }
+
+  const connectedCalls = toNumber(overall.connectedCalls);
+  const notConnectedCalls = toNumber(overall.notConnectedCalls);
+  const connectionRate = (connectedCalls / totalCalls) * 100;
+  const notConnectedRate = (notConnectedCalls / totalCalls) * 100;
+  const averageTalkSeconds = toNumber(overall.averageTalkSeconds);
+  const hourlyRows = timeResult[0];
+  const peakHour = [...hourlyRows].sort((left, right) => (
+    toNumber(right.totalCalls) - toNumber(left.totalCalls)
+    || toNumber(left.hour) - toNumber(right.hour)
+  ))[0];
+  const shiftTotals = new Map();
+  hourlyRows.forEach((row) => {
+    const current = shiftTotals.get(row.name) || { totalCalls: 0, connectedCalls: 0 };
+    current.totalCalls += toNumber(row.totalCalls);
+    current.connectedCalls += toNumber(row.connectedCalls);
+    shiftTotals.set(row.name, current);
+  });
+  const shifts = [...shiftTotals.entries()].map(([name, values]) => ({
+    name: normalizeName(name),
+    ...values,
+    connectionRate: values.connectedCalls / Math.max(values.totalCalls, 1) * 100
+  }));
+  const leadingShift = [...shifts].sort((left, right) => right.totalCalls - left.totalCalls)[0];
+  const leadingCampaign = campaignResult[0][0];
+  const quality = {
+    ...overall,
+    duplicateRecords: toNumber(duplicateResult[0][0]?.duplicateRecords)
+  };
+
+  const highlights = [
+    `Connection performance reached ${formatExecutivePercent(connectionRate)} across ${formatExecutiveNumber(totalCalls)} outbound calls.`
+  ];
+  const risks = [];
+  const dataQuality = [];
+  const recommendations = [];
+
+  if (peakHour) {
+    const hour = toNumber(peakHour.hour);
+    const nextHour = (hour + 1) % 24;
+    const peakShare = toNumber(peakHour.totalCalls) / totalCalls;
+    highlights.push(`Peak calling activity occurred at ${String(hour).padStart(2, '0')}:00 with ${formatExecutiveNumber(peakHour.totalCalls)} calls.`);
+
+    if (
+      toNumber(peakHour.totalCalls) >= EXECUTIVE_SUMMARY_RULES.minimumCalls
+      && peakShare >= (EXECUTIVE_SUMMARY_RULES.peakActivityMultiplier / 24)
+    ) {
+      recommendations.push(`Call demand is highest between ${String(hour).padStart(2, '0')}:00 and ${String(nextHour).padStart(2, '0')}:00. Review staffing during this period to ensure sufficient calling capacity.`);
+    }
+  }
+
+  if (leadingShift) {
+    const shiftShare = (leadingShift.totalCalls / totalCalls) * 100;
+    highlights.push(`${leadingShift.name} handled ${formatExecutivePercent(shiftShare)} of outbound activity.`);
+  }
+
+  if (leadingCampaign) {
+    const campaignShare = (toNumber(leadingCampaign.totalCalls) / totalCalls) * 100;
+    highlights.push(`${normalizeName(leadingCampaign.name)} accounted for ${formatExecutivePercent(campaignShare)} of outbound calls.`);
+
+    if (
+      toNumber(leadingCampaign.totalCalls) >= EXECUTIVE_SUMMARY_RULES.minimumCalls
+      && campaignShare >= EXECUTIVE_SUMMARY_RULES.campaignDependencyPercent
+    ) {
+      risks.push(`${normalizeName(leadingCampaign.name)} accounted for ${formatExecutivePercent(campaignShare)} of outbound calls, increasing reliance on one campaign.`);
+      recommendations.push(`Review campaign planning because ${normalizeName(leadingCampaign.name)} accounts for ${formatExecutivePercent(campaignShare)} of outbound activity.`);
+    }
+  }
+
+  if (averageTalkSeconds > 0) {
+    highlights.push(`Average talk time was ${formatExecutiveNumber(averageTalkSeconds)} seconds.`);
+  }
+
+  if (
+    totalCalls >= EXECUTIVE_SUMMARY_RULES.minimumCalls
+    && notConnectedRate >= EXECUTIVE_SUMMARY_RULES.highNotConnectedPercent
+  ) {
+    risks.push(`${formatExecutiveNumber(notConnectedCalls)} calls did not reach a customer, representing ${formatExecutivePercent(notConnectedRate)} of outbound calls.`);
+    recommendations.push(`Focus on reducing unsuccessful attempts because ${formatExecutiveNumber(notConnectedCalls)} calls did not reach a customer.`);
+  }
+
+  const eligibleShiftMinimum = Math.max(
+    EXECUTIVE_SUMMARY_RULES.minimumCalls,
+    totalCalls * (EXECUTIVE_SUMMARY_RULES.shiftMinimumSharePercent / 100)
+  );
+  const lowestEligibleShift = shifts
+    .filter((shift) => shift.totalCalls >= eligibleShiftMinimum)
+    .sort((left, right) => left.connectionRate - right.connectionRate)[0];
+
+  if (
+    lowestEligibleShift
+    && connectionRate - lowestEligibleShift.connectionRate >= EXECUTIVE_SUMMARY_RULES.shiftGapPercentagePoints
+  ) {
+    risks.push(`${lowestEligibleShift.name} connected ${formatExecutivePercent(lowestEligibleShift.connectionRate)} of calls, ${formatExecutivePercent(connectionRate - lowestEligibleShift.connectionRate)} below the overall rate.`);
+    recommendations.push(`Review ${lowestEligibleShift.name} calling conditions because its connection rate is below the overall result.`);
+  }
+
+  const eligibleAgents = agentResult[0]
+    .map((row) => ({
+      agentId: normalizeName(row.agentId, 'Unassigned'),
+      totalCalls: toNumber(row.totalCalls),
+      connectionRate: toNumber(row.connectedCalls) / Math.max(toNumber(row.totalCalls), 1) * 100
+    }))
+    .sort((left, right) => left.connectionRate - right.connectionRate);
+  const lowestAgent = eligibleAgents[0];
+  const highestAgent = eligibleAgents[eligibleAgents.length - 1];
+
+  if (
+    eligibleAgents.length >= 5
+    && highestAgent.connectionRate - lowestAgent.connectionRate >= EXECUTIVE_SUMMARY_RULES.agentRateSpreadPercentagePoints
+  ) {
+    risks.push(`Connection rates range from ${formatExecutivePercent(lowestAgent.connectionRate)} to ${formatExecutivePercent(highestAgent.connectionRate)} among agents with at least ${EXECUTIVE_SUMMARY_RULES.minimumCalls} calls.`);
+    recommendations.push(`Review the call handling used by Agent ${highestAgent.agentId}. This agent connected ${formatExecutivePercent(highestAgent.connectionRate)} of ${formatExecutiveNumber(highestAgent.totalCalls)} calls; if that result continues, consider sharing those practices with the wider team.`);
+  }
+
+  const auditChecks = [
+    ['Missing Group Assignment', quality.missingGroup, 3, 'Group Name', 'Campaign reporting cannot assign these calls to a group.', 'Populate Group Name before export.'],
+    ['Missing Called Number', quality.missingCalledNo, 3, 'Called No', 'Contact-level traceability and number-quality analysis are incomplete.', 'Populate the dialled number before export.'],
+    ['Invalid Called Number', quality.invalidCalledNo, 3, 'Called No', 'Malformed phone values reduce the reliability of contact analysis.', 'Use a numeric phone value with 7 to 15 digits and standard separators only.'],
+    ['Missing Agent ID', quality.missingAgent, 2, 'Agent ID', 'These calls cannot be attributed to individual agent performance.', 'Assign the correct Agent ID before importing the report.'],
+    ['Missing Disposition', quality.missingDisposition, 3, 'Disposition', 'These calls cannot be reliably classified as Connected or Not Connected.', 'Ensure every call has a valid Disposition before export.'],
+    ['Missing Sub-Disposition', quality.missingSubDisposition, 3, 'Sub-Disposition', 'Customer intent and campaign-outcome analysis become unreliable.', 'Capture a valid Sub-Disposition before closing the call.'],
+    ['Invalid Duration Format', quality.invalidDurationFormat, 3, 'Ring Duration, Queue Duration, Agent Duration, Hold Duration, Total Duration', 'Duration-based reporting excludes records with non-duration values.', 'Replace non-duration values with valid durations before import.'],
+    ['Negative Duration Values', quality.negativeDuration, 3, 'Ring Duration, Queue Duration, Agent Duration, Hold Duration, Total Duration', 'Negative call-stage durations are not valid operational measurements.', 'Correct negative duration values in the source Excel file.'],
+    ['Agent Duration Exceeds Total Duration', quality.agentDurationExceedsTotal, 3, 'Agent Duration, Total Duration', 'Call-stage durations are internally inconsistent.', 'Correct the duration values so Total Duration is at least Agent Duration.'],
+    ['Duration / Disposition Mismatch', quality.durationDispositionConflict, 3, 'Agent Duration, Disposition', 'The recorded call outcome does not match the actual talk time.', 'Review these calls and correct the Disposition.'],
+    ['Missing Call Start Time', quality.missingCallTime, 3, 'Call Start Time', 'These calls cannot be assigned to a reporting period, shift, hour, or monthly trend.', 'Populate Call Start Time before export.'],
+    ['Duplicate Call Records', quality.duplicateRecords, 3, 'Called No, Agent ID, Call Start Time, Duration fields', 'Duplicate rows inflate volumes, outcomes, and agent performance results.', 'Remove repeated records with the same call fingerprint before import.'],
+    ['Unexpected Placeholder Values', quality.unexpectedPlaceholderValues, 2, 'Group Name, Called No, Agent ID, Disposition, Sub-Disposition, Duration fields', 'Placeholder values prevent reliable source-field analysis.', 'Replace -, NA, N/A, and Unknown with the actual source value.']
+  ]
+    .map(([name, count, businessImpact, sourceFields, impact, action]) =>
+      createDataQualityObservation({
+        name,
+        count,
+        totalCalls,
+        businessImpact,
+        impact,
+        sourceFields: sourceFields.split(', '),
+        action
+      })
+    )
+    .sort((left, right) => (
+      DATA_QUALITY_SEVERITY_RANK[right.severity] - DATA_QUALITY_SEVERITY_RANK[left.severity]
+      || right.count - left.count
+      || left.name.localeCompare(right.name)
+    ));
+
+  const observations = auditChecks.filter((check) => check.isIssue);
+  dataQuality.push(...auditChecks);
+  const dataQualityScore = calculateDataQualityScore(totalCalls, quality);
+  const criticalIssues = observations
+    .filter((observation) => observation.severity === 'Critical')
+    .slice(0, 2);
+  const dataQualitySummary = criticalIssues.length
+    ? `Data quality needs attention. ${criticalIssues.length} critical issue${criticalIssues.length === 1 ? '' : 's'} ${criticalIssues.length === 1 ? 'requires' : 'require'} attention before the next upload: ${criticalIssues.map((issue) => issue.name).join(' and ')}.`
+    : observations.length
+      ? 'Data quality is good. No critical issues were detected in the selected dataset.'
+      : 'Data quality is excellent. No data issues were detected in the selected dataset.';
+
+  res.json({
+    data: {
+      highlights,
+      risks,
+      dataQuality,
+      dataQualityScore,
+      dataQualitySummary,
+      recommendations
+    }
   });
 };
 
@@ -1146,6 +1639,7 @@ module.exports = {
   getCallsByYear,
   getCallsByShift,
   getConnectedByHour,
+  getExecutiveSummary,
   getFilterOptions,
   getGroupDistribution,
   getKpis,

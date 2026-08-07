@@ -101,12 +101,6 @@ function CustomMonthTooltip({
         {row.notConnected.toFixed(1)}%
       </p>
 
-      <p>
-        Others:
-        {' '}
-        {row.others.toFixed(1)}%
-      </p>
-
     </div>
   );
 }
@@ -167,6 +161,7 @@ function TimeBarChart({
       const formatted = rows.map((item) => ({
 
   label: item.month,
+  month: item.month,
   year: item.year,
 
   totalCalls:
@@ -176,10 +171,7 @@ function TimeBarChart({
     Number(item.connected || 0),
 
   notConnected:
-    Number(item.nonConnected || 0),
-
-  others:
-    Number(item.others || 0)
+    Number(item.nonConnected || 0)
 
 }));
 
@@ -205,8 +197,8 @@ function TimeBarChart({
         }
 
         return (
-          monthOrder[a.label] -
-          monthOrder[b.label]
+          monthOrder[a.month] -
+          monthOrder[b.month]
         );
 
       });
@@ -659,28 +651,6 @@ if (index === 1) {
             />
 
           </Bar>
-
-          <Bar
-  name="Others"
-  dataKey="others"
-  stackId="month"
-  fill="#3b82f6"
->
-  <LabelList
-    dataKey="others"
-    position="center"
-    formatter={(value) =>
-      value > 0
-        ? `${Number(value).toFixed(1)}%`
-        : ''
-    }
-    style={{
-      fill: '#ffffff',
-      fontSize: 10,
-      fontWeight: 600
-    }}
-  />
-</Bar>
 
           {/* NOT CONNECTED */}
         <Bar

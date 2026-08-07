@@ -21,18 +21,10 @@ function HorizontalBarChart({
     return <EmptyState />;
   }
 
-  const total = data.reduce(
-    (sum, item) => sum + Number(item.value || 0),
-    0
-  );
-
   let processedData = data
     .map((item) => ({
       ...item,
-      percentage:
-        total > 0
-          ? (Number(item.value || 0) / total) * 100
-          : 0
+      percentage: Number(item.percentage || 0)
     }))
     .filter((item) => item.percentage > 0)
     .sort((a, b) => b.percentage - a.percentage)

@@ -27,6 +27,7 @@ router.post(
 
 router.get('/filter-options', asyncHandler(dashboardController.getFilterOptions));
 router.get('/kpis', asyncHandler(dashboardController.getKpis));
+router.get('/executive-summary', asyncHandler(dashboardController.getExecutiveSummary));
 router.get('/outcome-mix', asyncHandler(dashboardController.getOutcomeMix));
 router.get('/calls-by-hour', asyncHandler(dashboardController.getCallsByHour));
 router.get('/connected-by-hour', asyncHandler(dashboardController.getConnectedByHour));

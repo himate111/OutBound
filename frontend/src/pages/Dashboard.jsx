@@ -63,6 +63,7 @@ const defaultOptions = {
 
 const emptyDashboard = {
   kpis: null,
+  executiveSummary: null,
   outcomeMix: [],
   callsByHour: [],
   connectedByHour: [],
@@ -131,7 +132,8 @@ months: defaultOptions.months,
 
     try {
      const [
-  kpis,
+   kpis,
+  executiveSummary,
   outcomeMix,
   callsByHour,
   connectedByHour,
@@ -143,6 +145,7 @@ months: defaultOptions.months,
   groupDistribution
 ] = await Promise.all([
         dashboardApi.getKpis(activeFilters),
+        dashboardApi.getExecutiveSummary(activeFilters),
         dashboardApi.getOutcomeMix(activeFilters),
         dashboardApi.getCallsByHour(activeFilters),
         dashboardApi.getConnectedByHour(activeFilters),
@@ -156,6 +159,7 @@ months: defaultOptions.months,
 
       setDashboard({
         kpis,
+        executiveSummary,
         outcomeMix,
         callsByHour,
         connectedByHour,
@@ -267,7 +271,7 @@ months: defaultOptions.months,
         ) : null}
 
         {/* KPI ROW */}
-        <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-8">
+        <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-7">
           <KpiCard
             title="Total Calls"
             value={formatNumber(kpis.totalCalls)}
@@ -295,7 +299,7 @@ months: defaultOptions.months,
           />
 
           <KpiCard
-            title="Not Connected"
+            title="Not Connected Calls"
             value={formatNumber(kpis.notConnected)}
             icon={PhoneOff}
             accent="red"
@@ -307,14 +311,6 @@ months: defaultOptions.months,
             value={formatPercent(kpis.notConnectedPercent)}
             icon={Percent}
             accent="red"
-            loading={loading}
-          />
-
-          <KpiCard
-            title="Other %"
-            value={formatPercent(kpis.otherPercent)}
-            icon={Percent}
-            accent="blue"
             loading={loading}
           />
 
@@ -476,7 +472,7 @@ months: defaultOptions.months,
           {/* RIGHT SIDE */}
           <div className="xl:col-span-1">
             <div className="sticky top-5">
-              <DataInsights dashboard={dashboard} />
+              <DataInsights summary={dashboard.executiveSummary} />
             </div>
           </div>
 

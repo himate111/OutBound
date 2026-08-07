@@ -26,14 +26,15 @@ const cleanParams = (params = {}) => Object.entries(params).reduce((accumulator,
   return accumulator;
 }, {});
 
-const getData = async (path, params) => {
+const getData = async (path, params, options = {}) => {
 
     console.log('PATH:', path);
   console.log('PARAMS:', params);
 
 
   const response = await api.get(path, {
-    params: cleanParams(params)
+    params: cleanParams(params),
+    ...options
   });
 
   return response.data.data;
@@ -59,6 +60,10 @@ export const dashboardApi = {
     getData('/dashboard/filter-options', filters),
 
   getKpis: (filters) => getData('/dashboard/kpis', filters),
+  getExecutiveSummary: (filters) =>
+    getData('/dashboard/executive-summary', filters, {
+      paramsSerializer: { indexes: null }
+    }),
   getOutcomeMix: (filters) => getData('/dashboard/outcome-mix', filters),
   getCallsByHour: (filters) => getData('/dashboard/calls-by-hour', filters),
   getConnectedByHour: (filters) => getData('/dashboard/connected-by-hour', filters),
